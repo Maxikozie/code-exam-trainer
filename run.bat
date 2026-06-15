@@ -30,7 +30,7 @@ goto end
 :maybe_run
 echo.
 echo Dependency installation reported an error. Checking whether the required packages are already usable...
-"%VENV_PY%" -c "import PyQt6, dotenv, google.genai"
+"%VENV_PY%" -c "import PyQt6, dotenv, google.genai, httpx"
 if errorlevel 1 goto install_error
 echo Required packages are importable, starting the app anyway.
 "%VENV_PY%" main.py

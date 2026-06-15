@@ -4,10 +4,12 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from ai.deepseek_evaluator import DeepSeekEvaluationError, DeepSeekEvaluator
 from ai.gemini_evaluator import GeminiEvaluationError, GeminiEvaluator
 from core.candidate import ProgressState, QuestionCandidate
 from core.progress import ProgressRepository
 from core.scanner import ScanError, SourceScanner
+from core.settings import AI_PROVIDER_DEEPSEEK, AI_PROVIDER_GEMINI
 
 
 class ScanWorker(QObject):
@@ -41,22 +43,36 @@ class EvaluationWorker(QObject):
     finished = pyqtSignal(object)
     error = pyqtSignal(str, str)
 
-    def __init__(self, candidate: QuestionCandidate, answer: str, api_key: str, model: str):
+    def __init__(
+        self,
+        candidate: QuestionCandidate,
+        answer: str,
+        provider: str,
+        api_key: str,
+        model: str,
+        deepseek_base_url: str,
+    ):
         super().__init__()
         self.candidate = candidate
         self.answer = answer
+        self.provider = provider
         self.api_key = api_key
         self.model = model
+        self.deepseek_base_url = deepseek_base_url
 
     def run(self) -> None:
         try:
-            evaluator = GeminiEvaluator(self.api_key, self.model)
+            if self.provider == AI_PROVIDER_DEEPSEEK:
+                evaluator = DeepSeekEvaluator(self.api_key, self.model, self.deepseek_base_url)
+            else:
+                evaluator = GeminiEvaluator(self.api_key, self.model)
             result = evaluator.evaluate(self.candidate, self.answer)
             self.finished.emit(result)
-        except GeminiEvaluationError as exc:
+        except (GeminiEvaluationError, DeepSeekEvaluationError) as exc:
             self.error.emit(exc.friendly_message, exc.raw_message)
         except Exception as exc:
-            self.error.emit("Gemini evaluation failed. You can continue in offline mode.", str(exc))
+            provider_name = self.provider if self.provider in {AI_PROVIDER_GEMINI, AI_PROVIDER_DEEPSEEK} else "AI"
+            self.error.emit(f"{provider_name} evaluation failed. You can continue in offline mode.", str(exc))
 
 
 class SaveProgressWorker(QObject):

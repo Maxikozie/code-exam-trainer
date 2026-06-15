@@ -85,19 +85,41 @@ The app can reset progress for the current project and target, or reset all save
 
 Stored progress includes asked question IDs, known/review markers, AI scores, short answer history previews, coverage state, last session date, last selected model, and non-sensitive settings. The Gemini API key is not stored in progress.
 
-## Gemini Evaluation
+## AI Evaluation
 
-Gemini evaluation is optional. Offline mode works without an API key.
+AI evaluation is optional. Offline mode works without an API key.
 
-The default model is explicitly set to:
+The default provider is Gemini, and the default Gemini model is explicitly set to:
 
 ```text
 gemini-2.5-flash-lite
 ```
 
-The model can be changed in the settings field, but the app does not use automatic model selection, `latest`, `pro`, or expensive aliases by default.
+The provider dropdown supports:
 
-The evaluator uses the official `google-genai` Python SDK and sends only:
+- `Gemini`
+- `DeepSeek`
+
+The model dropdown changes by provider and is editable for custom model names.
+
+Gemini model options:
+
+- `gemini-2.5-flash-lite`
+- `gemini-2.5-flash`
+- `gemini-2.5-pro`
+
+DeepSeek model options:
+
+- `deepseek-v4-flash`
+- `deepseek-v4-pro`
+- `deepseek-chat`
+- `deepseek-reasoner`
+
+DeepSeek is called through its OpenAI-compatible chat completions API. The default DeepSeek model is `deepseek-v4-flash`. `deepseek-chat` and `deepseek-reasoner` are kept in the dropdown for compatibility, but DeepSeek marks them as legacy model names that map to `deepseek-v4-flash` modes.
+
+The app does not use automatic model selection or `latest` aliases by default.
+
+The evaluator sends only:
 
 - relative file path
 - selected line number
@@ -113,15 +135,25 @@ It never sends the full project for a normal question.
 Copy `.env.example` to `.env` and replace `your_key_here`:
 
 ```text
+AI_PROVIDER=Gemini
 GEMINI_API_KEY=your_key_here
 GEMINI_MODEL=gemini-2.5-flash-lite
+DEEPSEEK_API_KEY=your_deepseek_key_here
+DEEPSEEK_MODEL=deepseek-v4-flash
+DEEPSEEK_BASE_URL=https://api.deepseek.com
 ```
 
-You can also paste the key into the app settings for the current session, or set the `GEMINI_API_KEY` environment variable.
+You can also paste a key into the app settings for the current session, or set environment variables directly.
+
+Supported key variables:
+
+- `GEMINI_API_KEY`
+- `DEEPSEEK_API_KEY`
 
 Cost and safety notes:
 
-- Paid Gemini API usage may incur costs.
+- Paid API usage may incur costs.
+- DeepSeek prompts may be used for training unless you opt out in DeepSeek settings.
 - Do not commit `.env`.
 - Do not paste the key into GitHub.
 - Do not share screenshots containing the full key.

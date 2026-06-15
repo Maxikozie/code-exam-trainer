@@ -34,7 +34,17 @@ from core.candidate import AnswerResult, ProgressState, QuestionCandidate
 from core.progress import ProgressRepository, mark_for_review, mark_known, record_answer
 from core.question_generator import FULL_COVERAGE_MODE, MODES, RANDOM_MODE, REVIEW_MODE, QuestionGenerator
 from core.scanner import read_text_lines
-from core.settings import DEFAULT_GEMINI_MODEL, AppSettings, save_env_file
+from core.settings import (
+    AI_MODEL_OPTIONS,
+    AI_PROVIDER_DEEPSEEK,
+    AI_PROVIDER_GEMINI,
+    DEFAULT_AI_PROVIDER,
+    DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_DEEPSEEK_MODEL,
+    DEFAULT_GEMINI_MODEL,
+    AppSettings,
+    save_env_file,
+)
 from gui.widgets import OFFLINE_CHECKLIST, CodeSnippetView, format_feedback
 from gui.workers import EvaluationWorker, SaveProgressWorker, ScanWorker
 from utils.paths import default_project_root, env_file_path, progress_file_path
@@ -56,6 +66,15 @@ class MainWindow(QMainWindow):
         self.last_feedback: str = ""
         self.dark_mode = False
         self.showing_full_file = False
+        self.current_ai_provider = self.settings.ai_provider or DEFAULT_AI_PROVIDER
+        self.api_keys = {
+            AI_PROVIDER_GEMINI: self.settings.gemini_api_key,
+            AI_PROVIDER_DEEPSEEK: self.settings.deepseek_api_key,
+        }
+        self.provider_models = {
+            AI_PROVIDER_GEMINI: self.settings.gemini_model or DEFAULT_GEMINI_MODEL,
+            AI_PROVIDER_DEEPSEEK: self.settings.deepseek_model or DEFAULT_DEEPSEEK_MODEL,
+        }
         self._threads: list[QThread] = []
         self._workers: list[object] = []
 
@@ -100,33 +119,42 @@ class MainWindow(QMainWindow):
         project_layout.addWidget(self.start_button, 4, 1)
         layout.addWidget(project_group)
 
-        settings_group = QGroupBox("Gemini Settings")
+        settings_group = QGroupBox("AI Settings")
         settings_layout = QFormLayout(settings_group)
         self.ai_enabled_checkbox = QCheckBox("Enable AI evaluation")
         self.ai_enabled_checkbox.setChecked(self.settings.ai_enabled)
-        self.model_input = QLineEdit(self.settings.gemini_model or DEFAULT_GEMINI_MODEL)
-        self.api_key_input = QLineEdit(self.settings.gemini_api_key)
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems([AI_PROVIDER_GEMINI, AI_PROVIDER_DEEPSEEK])
+        self.provider_combo.setCurrentText(self.current_ai_provider)
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self._populate_model_combo(self.current_ai_provider, self.provider_models[self.current_ai_provider])
+        self.api_key_input = QLineEdit(self.api_keys.get(self.current_ai_provider, ""))
         self.api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_input.setPlaceholderText("GEMINI_API_KEY")
+        self.api_key_input.setPlaceholderText(self._api_key_env_name(self.current_ai_provider))
+        self.deepseek_base_url_label = QLabel("DeepSeek base URL")
+        self.deepseek_base_url_input = QLineEdit(self.settings.deepseek_base_url or DEFAULT_DEEPSEEK_BASE_URL)
         self.low_score_spin = QSpinBox()
         self.low_score_spin.setRange(0, 10)
         self.low_score_spin.setValue(self.settings.low_score_threshold)
         self.dark_mode_checkbox = QCheckBox("Dark mode")
         self.dark_mode_checkbox.toggled.connect(self._toggle_dark_mode)
-        self.cost_warning = QLabel(
-            "Paid Gemini API usage may incur costs. The app sends only the selected line, nearby context, detected block, and your explanation."
-        )
+        self.cost_warning = QLabel(self._cost_warning_for_provider(self.current_ai_provider))
         self.cost_warning.setWordWrap(True)
         save_env_button = QPushButton("Save key to .env")
         save_env_button.clicked.connect(self._save_key_to_env)
         settings_layout.addRow(self.ai_enabled_checkbox)
-        settings_layout.addRow("Model", self.model_input)
+        settings_layout.addRow("Provider", self.provider_combo)
+        settings_layout.addRow("Model", self.model_combo)
         settings_layout.addRow("API key", self.api_key_input)
+        settings_layout.addRow(self.deepseek_base_url_label, self.deepseek_base_url_input)
         settings_layout.addRow("Low-score review threshold", self.low_score_spin)
         settings_layout.addRow(self.dark_mode_checkbox)
         settings_layout.addRow(self.cost_warning)
         settings_layout.addRow(save_env_button)
         layout.addWidget(settings_group)
+        self.provider_combo.currentTextChanged.connect(self._provider_changed)
+        self._sync_provider_specific_fields()
 
         stats_group = QGroupBox("Session Stats")
         stats_layout = QFormLayout(stats_group)
@@ -241,6 +269,79 @@ class MainWindow(QMainWindow):
         feedback_layout.addWidget(self.feedback_edit)
         layout.addWidget(feedback_group, 3)
         return panel
+
+    def _populate_model_combo(self, provider: str, selected_model: str = "") -> None:
+        if not hasattr(self, "model_combo"):
+            return
+        options = AI_MODEL_OPTIONS.get(provider, AI_MODEL_OPTIONS[AI_PROVIDER_GEMINI])
+        selected = selected_model or self._default_model_for_provider(provider)
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItems(options)
+        self.model_combo.setCurrentText(selected)
+        self.model_combo.blockSignals(False)
+
+    def _provider_changed(self, provider: str) -> None:
+        if provider not in AI_MODEL_OPTIONS:
+            provider = DEFAULT_AI_PROVIDER
+        self._store_current_provider_inputs()
+        self.current_ai_provider = provider
+        self._populate_model_combo(provider, self.provider_models.get(provider, self._default_model_for_provider(provider)))
+        self.api_key_input.setText(self.api_keys.get(provider, ""))
+        self.api_key_input.setPlaceholderText(self._api_key_env_name(provider))
+        self.cost_warning.setText(self._cost_warning_for_provider(provider))
+        self._sync_provider_specific_fields()
+        self._save_settings_only()
+
+    def _store_current_provider_inputs(self) -> None:
+        if not hasattr(self, "api_key_input") or not hasattr(self, "model_combo"):
+            return
+        provider = self.current_ai_provider if self.current_ai_provider in AI_MODEL_OPTIONS else DEFAULT_AI_PROVIDER
+        self.api_keys[provider] = self.api_key_input.text().strip()
+        self.provider_models[provider] = self.model_combo.currentText().strip() or self._default_model_for_provider(provider)
+
+    def _current_provider(self) -> str:
+        if not hasattr(self, "provider_combo"):
+            return self.current_ai_provider
+        provider = self.provider_combo.currentText()
+        return provider if provider in AI_MODEL_OPTIONS else DEFAULT_AI_PROVIDER
+
+    def _current_model(self) -> str:
+        if not hasattr(self, "model_combo"):
+            return self.provider_models.get(self.current_ai_provider, self._default_model_for_provider(self.current_ai_provider))
+        provider = self._current_provider()
+        return self.model_combo.currentText().strip() or self._default_model_for_provider(provider)
+
+    def _current_api_key(self) -> str:
+        self._store_current_provider_inputs()
+        provider = self._current_provider()
+        return self.api_keys.get(provider, "").strip() or os.getenv(self._api_key_env_name(provider), "").strip()
+
+    def _default_model_for_provider(self, provider: str) -> str:
+        if provider == AI_PROVIDER_DEEPSEEK:
+            return DEFAULT_DEEPSEEK_MODEL
+        return DEFAULT_GEMINI_MODEL
+
+    def _api_key_env_name(self, provider: str) -> str:
+        if provider == AI_PROVIDER_DEEPSEEK:
+            return "DEEPSEEK_API_KEY"
+        return "GEMINI_API_KEY"
+
+    def _cost_warning_for_provider(self, provider: str) -> str:
+        shared = "The app sends only the selected line, nearby context, detected block, and your explanation."
+        if provider == AI_PROVIDER_DEEPSEEK:
+            return (
+                "DeepSeek API usage may incur costs after free credits. "
+                "Check DeepSeek's data policy; prompts may be used for training unless you opt out. "
+                + shared
+            )
+        return "Paid Gemini API usage may incur costs. " + shared
+
+    def _sync_provider_specific_fields(self) -> None:
+        is_deepseek = self.current_ai_provider == AI_PROVIDER_DEEPSEEK
+        if hasattr(self, "deepseek_base_url_label"):
+            self.deepseek_base_url_label.setVisible(is_deepseek)
+            self.deepseek_base_url_input.setVisible(is_deepseek)
 
     def _apply_style(self) -> None:
         if hasattr(self, "code_view"):
@@ -473,8 +574,14 @@ class MainWindow(QMainWindow):
         stored_dark_mode = self.progress.settings.get("dark_mode") if self.progress.settings else None
         if isinstance(stored_dark_mode, bool) and self.dark_mode_checkbox.isChecked() != stored_dark_mode:
             self.dark_mode_checkbox.setChecked(stored_dark_mode)
+        stored_provider = self.progress.settings.get("ai_provider") if self.progress.settings else None
+        if stored_provider in AI_MODEL_OPTIONS and self.provider_combo.currentText() != stored_provider:
+            self.provider_combo.setCurrentText(stored_provider)
+        stored_model = self.progress.settings.get("ai_model") if self.progress.settings else None
+        if isinstance(stored_model, str) and stored_model.strip():
+            self.model_combo.setCurrentText(stored_model.strip())
         self.progress.selected_mode = self.mode_combo.currentText()
-        self.progress.last_selected_model = self.model_input.text().strip() or DEFAULT_GEMINI_MODEL
+        self.progress.last_selected_model = self._current_model()
         self.generator = QuestionGenerator(self.candidates)
         self._set_session_controls_enabled(True)
         self.update_stats()
@@ -514,7 +621,11 @@ class MainWindow(QMainWindow):
     def _display_candidate(self, candidate: QuestionCandidate) -> None:
         self.question_title.setText(f"{candidate.relative_path}:{candidate.line_number}")
         block_text = candidate.block_label or "No enclosing block detected"
-        ai_status = "AI evaluation enabled" if self.ai_enabled_checkbox.isChecked() else "Offline mode"
+        ai_status = (
+            f"AI: {self._current_provider()} / {self._current_model()}"
+            if self.ai_enabled_checkbox.isChecked()
+            else "Offline mode"
+        )
         self.question_meta.setText(
             f"Type: {candidate.candidate_type} | Difficulty: {candidate.difficulty} | Block: {block_text} | {ai_status}"
         )
@@ -601,21 +712,23 @@ class MainWindow(QMainWindow):
             self.feedback_edit.setPlainText(self.last_feedback)
             return
 
-        api_key = self.api_key_input.text().strip() or os.getenv("GEMINI_API_KEY", "").strip()
+        provider = self._current_provider()
+        api_key = self._current_api_key()
         if not api_key:
             self._show_warning(
-                "Missing Gemini API key",
-                "AI evaluation is enabled, but no API key was found. The answer was saved in offline mode.",
+                f"Missing {provider} API key",
+                f"AI evaluation is enabled, but no {self._api_key_env_name(provider)} value was found. The answer was saved in offline mode.",
             )
             self._record_answer_and_save(None, answer)
             self.last_feedback = OFFLINE_CHECKLIST
             self.feedback_edit.setPlainText(self.last_feedback)
             return
 
-        model = self.model_input.text().strip() or DEFAULT_GEMINI_MODEL
-        self.feedback_edit.setPlainText("Evaluating with Gemini...")
+        model = self._current_model()
+        deepseek_base_url = self.deepseek_base_url_input.text().strip() or DEFAULT_DEEPSEEK_BASE_URL
+        self.feedback_edit.setPlainText(f"Evaluating with {provider}...")
         self._set_question_buttons_enabled(False)
-        worker = EvaluationWorker(self.current_candidate, answer, api_key, model)
+        worker = EvaluationWorker(self.current_candidate, answer, provider, api_key, model, deepseek_base_url)
         thread = self._prepare_worker_thread(worker)
         worker.finished.connect(lambda result: self._ai_finished(result, answer))
         worker.error.connect(lambda friendly, raw: self._ai_failed(friendly, raw, answer))
@@ -639,10 +752,18 @@ class MainWindow(QMainWindow):
     def _record_answer_and_save(self, result: AnswerResult | None, answer: str) -> None:
         if not self.current_candidate or not self.progress:
             return
+        self._store_current_provider_inputs()
+        provider = self._current_provider()
+        model = self._current_model()
         self.progress.selected_mode = self.mode_combo.currentText()
-        self.progress.last_selected_model = self.model_input.text().strip() or DEFAULT_GEMINI_MODEL
+        self.progress.last_selected_model = model
         self.progress.settings = {
             "ai_enabled": self.ai_enabled_checkbox.isChecked(),
+            "ai_provider": provider,
+            "ai_model": model,
+            "gemini_model": self.provider_models.get(AI_PROVIDER_GEMINI, DEFAULT_GEMINI_MODEL),
+            "deepseek_model": self.provider_models.get(AI_PROVIDER_DEEPSEEK, DEFAULT_DEEPSEEK_MODEL),
+            "deepseek_base_url": self.deepseek_base_url_input.text().strip() or DEFAULT_DEEPSEEK_BASE_URL,
             "low_score_threshold": self.low_score_spin.value(),
             "dark_mode": self.dark_mode,
         }
@@ -722,7 +843,7 @@ class MainWindow(QMainWindow):
             project_root=str(self.project_root),
             target=target,
             selected_mode=self.mode_combo.currentText(),
-            last_selected_model=self.model_input.text().strip() or DEFAULT_GEMINI_MODEL,
+            last_selected_model=self._current_model(),
         )
         self.progress_repo.save_state(self.progress)
         self.update_stats()
@@ -805,21 +926,31 @@ class MainWindow(QMainWindow):
             self.next_question()
 
     def _save_key_to_env(self) -> None:
-        api_key = self.api_key_input.text().strip()
+        self._store_current_provider_inputs()
+        provider = self._current_provider()
+        api_key = self.api_keys.get(provider, "").strip()
         if not api_key:
-            self._show_warning("No API key", "Paste a Gemini API key before saving .env.")
+            self._show_warning("No API key", f"Paste a {provider} API key before saving .env.")
             return
         reply = QMessageBox.warning(
             self,
             "Save API key in plain text?",
-            "This writes the key to code_exam_trainer/.env in plain text. Do not commit or share that file.",
+            "This writes API settings to code_exam_trainer/.env in plain text. Do not commit or share that file.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         try:
-            save_env_file(env_file_path(), api_key, self.model_input.text().strip() or DEFAULT_GEMINI_MODEL)
-            self.statusBar().showMessage("Saved Gemini settings to .env.")
+            save_env_file(
+                env_file_path(),
+                provider,
+                self.api_keys.get(AI_PROVIDER_GEMINI, ""),
+                self.provider_models.get(AI_PROVIDER_GEMINI, DEFAULT_GEMINI_MODEL),
+                self.api_keys.get(AI_PROVIDER_DEEPSEEK, ""),
+                self.provider_models.get(AI_PROVIDER_DEEPSEEK, DEFAULT_DEEPSEEK_MODEL),
+                self.deepseek_base_url_input.text().strip() or DEFAULT_DEEPSEEK_BASE_URL,
+            )
+            self.statusBar().showMessage("Saved AI settings to .env.")
         except OSError as exc:
             self._show_warning("Could not save .env", str(exc))
 
@@ -837,9 +968,18 @@ class MainWindow(QMainWindow):
     def _save_settings_only(self) -> None:
         if not self.progress:
             return
+        self._store_current_provider_inputs()
+        provider = self._current_provider()
+        model = self._current_model()
+        self.progress.last_selected_model = model
         self.progress.settings = {
             **self.progress.settings,
             "ai_enabled": self.ai_enabled_checkbox.isChecked(),
+            "ai_provider": provider,
+            "ai_model": model,
+            "gemini_model": self.provider_models.get(AI_PROVIDER_GEMINI, DEFAULT_GEMINI_MODEL),
+            "deepseek_model": self.provider_models.get(AI_PROVIDER_DEEPSEEK, DEFAULT_DEEPSEEK_MODEL),
+            "deepseek_base_url": self.deepseek_base_url_input.text().strip() or DEFAULT_DEEPSEEK_BASE_URL,
             "low_score_threshold": self.low_score_spin.value(),
             "dark_mode": self.dark_mode,
         }
